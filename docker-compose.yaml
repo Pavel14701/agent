@@ -1,0 +1,256 @@
+x-common-env: &common-env
+  DB_USER: ${DB_USER:-agent}
+  DB_PASS: ${DB_PASS:-secret}
+  DB_NAME: ${DB_NAME:-agent_db}
+  REDIS_USER: ${REDIS_USER:-agent}
+  REDIS_USER_PASS: ${REDIS_USER_PASS:-secret}
+  REDIS_PASS: ${REDIS_PASS:-secret}
+  MQ_USER: ${MQ_USER:-agent}
+  MQ_PASS: ${MQ_PASS:-secret}
+
+services:
+  postgres:
+    image: postgres:18.0
+    container_name: agent-postgres
+    environment:
+      <<: *common-env
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASS}
+      POSTGRES_DB: ${DB_NAME}
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./backups/pg_data:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  redis:
+    image: redis:8.2.2-alpine
+    container_name: agent-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./backups/redis_data:/data
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASS}
+      --user ${REDIS_USER} on >${REDIS_USER_PASS} ~* +@all
+      --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASS}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  rabbitmq:
+    image: rabbitmq:4.2.0-management-alpine
+    container_name: agent-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"   # веб-интерфейс управления
+    environment:
+      <<: *common-env
+      RABBITMQ_DEFAULT_USER: ${MQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${MQ_PASS}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  qdrant:
+    image: qdrant/qdrant:v1.16.3-gpu-nvidia
+    container_name: agent-qdrant
+    ports:
+      - "6333:6333"   # HTTP API
+      - "6334:6334"   # gRPC API
+    volumes:
+      - ./qdrant_storage:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__ENABLE_GPU=true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  ollama:
+    image: ollama/ollama:0.16.1
+    container_name: agent-ollama
+    runtime: nvidia          # <-- Проброс GPU
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - OLLAMA_LOAD_TIMEOUT=5m
+      - OLLAMA_MAX_VRAM=8589934592   # 8 ГБ, подстройте под себя
+      - OLLAMA_KEEP_ALIVE=24h
+    ports:
+      - "11434:11434"
+    entrypoint: ["/usr/bin/bash", "-c"]
+    command:
+      - |
+        /bin/ollama serve &
+        sleep 10
+        echo "--- Pulling DeepSeek-R1 8B ---"
+        ollama pull deepseek-r1:8b
+        echo "--- Creating custom models for sub-agents ---"
+        ollama create orchestrator -f /models/orchestrator.Modelfile
+        ollama create rag-agent -f /models/rag.Modelfile
+        ollama create code-agent -f /models/code.Modelfile
+        ollama create summarizer -f /models/summarizer.Modelfile
+        wait
+    volumes:
+      - ./ollama_data:/root/.ollama
+      - ./ollama_models:/models:ro   # Modelfile'ы
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  rag-mcp-server:
+    build: ./mcp-servers/rag
+    container_name: rag-mcp-server
+    environment:
+      <<: *common-env
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "8001:8000"   # HTTP/SSE эндпоинт для MCP клиента
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  code-mcp-server:
+    build: ./mcp-servers/code
+    container_name: code-mcp-server
+    environment:
+      <<: *common-env
+      RABBITMQ_URL: amqp://${MQ_USER}:${MQ_PASS}@rabbitmq:5672
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "8002:8000"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  memory-mcp-server:
+    build: ./mcp-servers/memory
+    container_name: memory-mcp-server
+    environment:
+      <<: *common-env
+      REDIS_URL: redis://${REDIS_USER}:${REDIS_USER_PASS}@redis:6379
+      DATABASE_URL: postgresql+asyncpg://${DB_USER}:${DB_PASS}@postgres:5432/${DB_NAME}
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "8003:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  agent-core:
+    build: ./agent-core
+    container_name: agent-core
+    environment:
+      <<: *common-env
+      OLLAMA_URL: http://ollama:11434
+      MCP_RAG_URL: http://rag-mcp-server:8000/sse
+      MCP_CODE_URL: http://code-mcp-server:8000/sse
+      MCP_MEMORY_URL: http://memory-mcp-server:8000/sse
+      REDIS_URL: redis://${REDIS_USER}:${REDIS_USER_PASS}@redis:6379
+      DATABASE_URL: postgresql+asyncpg://${DB_USER}:${DB_PASS}@postgres:5432/${DB_NAME}
+    ports:
+      - "8000:8000"   # API для UI
+    depends_on:
+      rag-mcp-server:
+        condition: service_started
+      code-mcp-server:
+        condition: service_started
+      memory-mcp-server:
+        condition: service_started
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+  chainlit-ui:
+    build: ./ui
+    container_name: chainlit-ui
+    environment:
+      - AGENT_API_URL=http://agent-core:8000
+    ports:
+      - "8501:8501"   # веб-интерфейс
+    depends_on:
+      - agent-core
+    restart: unless-stopped
+    networks:
+      - agent-network
+
+networks:
+  agent-network:
+    driver: bridge
+
+volumes:
+  pg_data:
+    driver: local
+    driver_opts:
+      device: ./backups/pg_data
+      o: bind
+      type: none
+  redis_data:
+    driver: local
+    driver_opts:
+      device: ./backups/redis_data
+      o: bind
+      type: none
+  qdrant_storage:
+    driver: local
+    driver_opts:
+      device: ./qdrant_storage
+      o: bind
+      type: none
+  ollama_data:
+    driver: local
+    driver_opts:
+      device: ./ollama_data
+      o: bind
+      type: none
